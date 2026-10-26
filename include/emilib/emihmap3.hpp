@@ -1,4 +1,4 @@
-// LICENSE:
+﻿// LICENSE:
 // version 1.2.0
 // https://github.com/ktprime/emhash/blob/master/include/emilib/emihmap3.hpp
 //
@@ -158,10 +158,14 @@ private:
     using htype = HashMap<KeyT, ValueT, HashT, EqT, AllocT>;
 
     using PairT = std::pair<const KeyT, ValueT>;
-    // The block hosts SIMD-aligned state bytes at offset 0, so it is allocated through a
-    // max_align_t-rebound allocator (16B on mainstream targets) — the same alignment contract
-    // malloc provided before allocator support. PairT alignment (<= 16B) is covered too.
-    using RawAlloc = typename std::allocator_traits<AllocT>::template rebind_alloc<std::max_align_t>;
+    // The block hosts SIMD-aligned state bytes at offset 0, so it must be allocated through an
+    // explicitly over-aligned rebound type — the same alignment contract malloc provided before
+    // allocator support. std::max_align_t cannot be used here: it is only 8B-aligned on
+    // MSVC/x64 (long double == double), which made _mm_load_si128 fault on misaligned states.
+    // alignas(64) covers every simd_bytes variant (SSE2 16B / AVX2 32B / AVX512 64B);
+    // sizeof == alignment so the element count reproduces the block size exactly.
+    struct alignas(64) AlignedBlock {};
+    using RawAlloc = typename std::allocator_traits<AllocT>::template rebind_alloc<AlignedBlock>;
     using RawAllocTraits = std::allocator_traits<RawAlloc>;
 
 public:
@@ -298,8 +302,8 @@ public:
         using pointer = value_type*;
         using reference = value_type&;
 
-        explicit const_iterator(const iterator& it)
-            : _map(it._map), _bucket(it._bucket), _bmask(it._bmask), _from(it._from) {}
+        const_iterator(const iterator& it) // implicit: std containers require iterator -> const_iterator
+            : _map(it._map), _bmask(it._bmask), _bucket(it._bucket), _from(it._from) {}
         const_iterator(const htype* hash_map, size_t bucket) : _map(hash_map), _bucket(bucket) { init(); }
 
         void init() {
@@ -421,7 +425,8 @@ public:
         clear_data();
         _num_filled = 0;
         if (_buffer != nullptr)
-            RawAllocTraits::deallocate(_alloc, reinterpret_cast<std::max_align_t*>(_buffer), block_pair_elems(_num_buckets));
+            RawAllocTraits::deallocate(_alloc, reinterpret_cast<AlignedBlock*>(_buffer),
+                                       block_pair_elems(_num_buckets));
     }
 
     [[nodiscard]] allocator_type get_allocator() const noexcept { return allocator_type(_alloc); }
@@ -438,7 +443,7 @@ public:
             // Release the old block BEFORE zeroing _num_buckets: the deallocation element
             // count is derived from it, so it must still hold the old capacity here.
             if (_buffer != nullptr) {
-                RawAllocTraits::deallocate(_alloc, reinterpret_cast<std::max_align_t*>(_buffer),
+                RawAllocTraits::deallocate(_alloc, reinterpret_cast<AlignedBlock*>(_buffer),
                                            block_pair_elems(_num_buckets));
                 _buffer = nullptr;
                 _states = nullptr;
@@ -511,6 +516,9 @@ public:
         if (mlf <= max_load_factor() && mlf > min_load_factor())
             _mlf = static_cast<uint32_t>((1 << 28) / mlf);
     }
+
+    hasher hash_function() const noexcept { return _hasher; }
+    key_equal key_eq() const noexcept { return _eq; }
 
     constexpr uint64_t max_size() const { return 1ull << (sizeof(_num_buckets) * 8 - 1); }
     constexpr uint64_t max_bucket_count() const { return max_size(); }
@@ -650,6 +658,11 @@ public:
         return do_insert(std::forward<Args>(args)...);
     }
 
+    // hint is ignored (the underlying open-addressing layout cannot use it); kept for API parity
+    template <class... Args> iterator emplace_hint(const_iterator, Args&&... args) noexcept {
+        return emplace(std::forward<Args>(args)...).first;
+    }
+
     std::pair<iterator, bool> insert(value_type&& value) noexcept { return do_insert(std::move(value)); }
 
     std::pair<iterator, bool> insert(const value_type& value) noexcept { return do_insert(value); }
@@ -662,7 +675,9 @@ public:
     }
 #endif
 
-    template <typename Iter> void insert(Iter beginc, Iter endc) noexcept {
+    // SFINAE-constrained to real iterators: a bare insert(3, 4) must be a
+    // compile error instead of dereferencing ints as range iterators
+    template <typename Iter, typename = decltype(*std::declval<Iter&>())> void insert(Iter beginc, Iter endc) noexcept {
         rehash(static_cast<size_t>(endc - beginc) + _num_filled);
         for (; beginc != endc; ++beginc)
             do_insert(beginc->first, beginc->second);
@@ -697,6 +712,8 @@ public:
         _num_filled++;
         return bucket;
     }
+
+    size_t insert_unique(const value_type& value) noexcept { return insert_unique(value.first, value.second); }
 
     template <typename K, typename V> size_t insert_unique2(K&& key, V&& val) noexcept {
         size_t main_bucket;
@@ -781,23 +798,25 @@ public:
         return 1;
     }
 
-    void erase(const const_iterator& cit) noexcept { _erase(cit._bucket); }
-
-    void erase(iterator it) noexcept { _erase(it._bucket); }
-
-    void _erase(size_t bucket) noexcept {
-        _num_filled -= 1;
-        if (need_explicit_dtor())
-            pair_at(bucket).~PairT();
-#if 1
-        const auto gbucket = bucket / simd_bytes * simd_bytes;
-        state_at(bucket) = group_mask(gbucket) == State::EEMPTY ? State::EEMPTY : State::EDELETE;
-#else
-        state_at(bucket) = State::EDELETE;
-        if (EMH_UNLIKELY(_num_filled == 0))
-            clear_meta();
-#endif
+    // erase returning the iterator to the next element (advancing before the erase
+    // keeps the walk on the same code path as a normal ++ traversal)
+    iterator erase(const const_iterator& cit) noexcept {
+        iterator next(this, cit._bucket);
+        ++next;
+        _erase(cit._bucket);
+        return next;
     }
+
+    iterator erase(iterator it) noexcept {
+        iterator next = it;
+        ++next;
+        _erase(it._bucket);
+        return next;
+    }
+
+    // iterator-shaped fast erase; the raw bucket form is private (an int key
+    // would silently convert to a bucket index and erase the wrong element)
+    void _erase(const const_iterator& cit) noexcept { _erase(cit._bucket); }
 
     iterator erase(const_iterator first, const_iterator last) noexcept {
         auto iend = cend();
@@ -886,7 +905,6 @@ public:
         const auto num_buckets = static_cast<size_t>(buckets);
         // States: num_buckets bytes + simd_bytes sentinel bytes, rounded up to 64B boundary
         const auto states_alloc = ((static_cast<size_t>(num_buckets) + simd_bytes + 63) / 64) * 64;
-        const auto pairs_size = (static_cast<size_t>(num_buckets) + 1) * sizeof(PairT);
 
         auto* new_buffer = reinterpret_cast<char*>(RawAllocTraits::allocate(_alloc, block_pair_elems(num_buckets)));
         auto* new_states = reinterpret_cast<int8_t*>(new_buffer);
@@ -942,19 +960,36 @@ public:
 #endif
 
         if (old_buffer != nullptr)
-            RawAllocTraits::deallocate(_alloc, reinterpret_cast<std::max_align_t*>(old_buffer), block_pair_elems(old_num_buckets));
+            RawAllocTraits::deallocate(_alloc, reinterpret_cast<AlignedBlock*>(old_buffer),
+                                       block_pair_elems(old_num_buckets));
     }
 
 private:
+    // raw-bucket fast erase (private: an int key argument would silently
+    // convert to a bucket index and erase the wrong element)
+    void _erase(size_t bucket) noexcept {
+        _num_filled -= 1;
+        if (need_explicit_dtor())
+            pair_at(bucket).~PairT();
+#if 1
+        const auto gbucket = bucket / simd_bytes * simd_bytes;
+        state_at(bucket) = group_mask(gbucket) == State::EEMPTY ? State::EEMPTY : State::EDELETE;
+#else
+        state_at(bucket) = State::EDELETE;
+        if (EMH_UNLIKELY(_num_filled == 0))
+            clear_meta();
+#endif
+    }
+
     // The single mixed block layout is [states (64B-rounded)][pairs (buckets+1)]. The whole block
-    // is allocated as max_align_t elements through the rebound allocator so the SIMD state bytes
-    // at offset 0 keep their 16B alignment regardless of the user allocator. The element count is
-    // a pure function of num_buckets so deallocation reproduces it exactly.
+    // is allocated as 64B-aligned AlignedBlock elements through the rebound allocator so the SIMD
+    // state bytes at offset 0 keep their alignment regardless of the user allocator. The element
+    // count is a pure function of num_buckets so deallocation reproduces it exactly.
     static uint64_t block_pair_elems(uint64_t num_buckets) noexcept {
         const auto states_alloc = ((num_buckets + simd_bytes + 63) / 64) * 64;
         const auto pairs_size = (num_buckets + 1) * sizeof(PairT);
         const auto total = states_alloc + pairs_size;
-        return (total + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t);
+        return (total + sizeof(AlignedBlock) - 1) / sizeof(AlignedBlock);
     }
 
 private:

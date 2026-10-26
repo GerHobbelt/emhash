@@ -777,17 +777,12 @@ public:
         }
         return found;
     }
-
-    [[nodiscard]] ValueT* try_get(const KeyT& key, uint64_t key_hash) noexcept {
-        const auto slot = find_filled_slot(key, key_hash);
-        return slot != _num_filled ? &_pairs[slot].second : nullptr;
-    }
-
-    [[nodiscard]] const ValueT* try_get(const KeyT& key, uint64_t key_hash) const noexcept {
-        const auto slot = find_filled_slot(key, key_hash);
-        return slot != _num_filled ? &_pairs[slot].second : nullptr;
-    }
     ///@}
+    // Note: the pointer-returning try_get(key, key_hash) overload was removed:
+    // for integral value types it made try_get(key, val) an ambiguous call
+    // (the value lvalue could convert to uint64_t), producing compile errors
+    // in multi-header builds and silently wrong overload selection elsewhere.
+    // Use try_get(key, val, hash(key)) or the pointer form try_get(key).
 
     const ValueT& index(const uint32_t slot) const noexcept { return _pairs[slot].second; }
 
@@ -914,12 +909,6 @@ public:
 
         _pairs[slot].second = std::move(val);
         return true;
-    }
-
-    /// Convenience function.
-    [[nodiscard]] ValueT get_or_return_default(const KeyT& key) const noexcept {
-        const auto slot = find_filled_slot(key);
-        return slot == _num_filled ? ValueT() : _pairs[slot].second;
     }
 
     // -----------------------------------------------------
@@ -1177,6 +1166,14 @@ public:
         const auto sbucket = find_slot_bucket(slot, main_bucket);
         erase_slot(sbucket, main_bucket);
         return {this, slot};
+    }
+
+    // void-returning erase (skips the iterator return); same work as erase(const_iterator)
+    void _erase(const const_iterator& cit) noexcept {
+        const auto slot = static_cast<size_type>(cit.kv_ - _pairs);
+        size_type main_bucket;
+        const auto sbucket = find_slot_bucket(slot, main_bucket);
+        erase_slot(sbucket, main_bucket);
     }
 
     // only last >= first
