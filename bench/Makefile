@@ -81,7 +81,7 @@ endif
 ifneq ($(std),)
 CXXFLAGS += -std=c++$(std)
 else
-CXXFLAGS += -std=c++23
+CXXFLAGS += -std=c++20
 endif
 
 ifneq ($(check),)

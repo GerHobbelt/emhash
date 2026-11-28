@@ -23,7 +23,7 @@
 
 #pragma once
 
-#include "emhash/config.hpp"
+#include "config.h"
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
@@ -863,7 +863,7 @@ public:
     }
     EMH_INLINE std::pair<iterator, bool> insert(value_type&& value) { return do_insert(std::move(value)); }
 
-    template <typename K, typename V> std::pair<iterator, bool> do_insert(K&& key, V&& val) {
+    template <typename K, typename V> EMH_INLINE std::pair<iterator, bool> do_insert(K&& key, V&& val) {
         auto hash = hash_for(key);
         auto pos0 = position_for(hash);
 
@@ -890,7 +890,7 @@ public:
         return do_insert(value.first, value.second);
     }
 
-    template <class... Args> std::pair<iterator, bool> emplace(Args&&... args) {
+    template <class... Args> EMH_INLINE std::pair<iterator, bool> emplace(Args&&... args) {
         return do_insert(std::forward<Args>(args)...);
     }
 
@@ -1027,7 +1027,7 @@ public:
 
     // erase returning the iterator to the next element (advancing before the erase
     // keeps the walk on the same code path as a normal ++ traversal)
-    iterator erase(const iterator& it) noexcept {
+    EMH_INLINE iterator erase(const iterator& it) noexcept {
         iterator next = it;
         ++next;
         erase_at(it._pc, it._p, hash_for(it._p->first));
@@ -1592,9 +1592,12 @@ private:
 
     // ─── data members ─────────────────────────────────────────────────
 
-    detail::ebo<HashT, 0> _hasher_base;
-    detail::ebo<EqT, 1> _eq_base;
-    detail::ebo<PairAlloc, 2> _alloc_base; // EBO: zero-size for empty allocators
+    // EBO wrappers: [[no_unique_address]] makes an empty hasher/eq/allocator zero-size even
+    // as a member (the ebo base alone only helps when the wrapper itself is a base class),
+    // so the three empties stop forcing 8 bytes of padding before _groups.
+    EMH_NO_UNIQUE_ADDRESS detail::ebo<HashT, 0> _hasher_base;
+    EMH_NO_UNIQUE_ADDRESS detail::ebo<EqT, 1> _eq_base;
+    EMH_NO_UNIQUE_ADDRESS detail::ebo<PairAlloc, 2> _alloc_base; // EBO: zero-size for empty allocators
 
     group15* _groups = dummy_groups(); // derived pointer into _pairs allocation
     PairT* _pairs = nullptr;           // base allocation pointer
