@@ -1349,6 +1349,98 @@ WSL 上再用 clang 20.1.8 与 gcc 16.0.1 各测一遍（同一台机器，`-O3 
 
 
 
+### AK. 实测否决：`emihmap1d` 的组线性探测改为三角跳探（2026-11-28）
+
+- 现状：emihmap1d 是唯一 **纯线性组扫描** 的 map（`next_bucket = (next_bucket +
+  simd_bytes) & _mask`，见 `find_filled_bucket` / `probe_empty` / `find_or_allocate`
+  三处），无任何探测界元数据，靠"窗内首个 empty 截断指纹 mask"保证正确性。
+  它的 `_slots[]` 间接层使探测顺序本来可以任意，所以看起来最适合去线性化。
+- 尝试：复用 `emihmap1` 的跳探方案——前 7 跳为三角组偏移（1,3,6,10,15,21,28 组），
+  之后用 `((_num_buckets/8/simd_bytes)|1)*simd_bytes` 的奇数**组**步长；探测界存进每组
+  状态字最后一个字节（可用槽 16→15，`slot_size/group_index/group_bmask`），255 表示饱和、
+  退化为"探到 empty 为止"。同时保留"窗内首个 empty 截断"以保证正确性，单组表
+  （`_num_buckets <= simd_bytes`）强制从槽 0 开始，避免绕回后落点早于起始槽。
+- 正确性：churn/erase/reinsert/iterate 计数/copy 对拍全部通过（两版同 harness）。
+- 实测（单 map 专用 harness，ab.sh 6 对 × 3 reps 取最小，200k int64；A=线性基线，
+  B=三角跳探，负 delta 表示 A 更快）：
+
+  | workload | A (ns/elem) | B (ns/elem) | 胜场 | delta |
+  |---|---|---|---|---|
+  | insert | 140.6 | 131.8 | 1:5 | B +6.75% |
+  | find_hit | 15.4 | 15.9 | 2:4 | −2.92%（均值与胜场矛盾→噪声） |
+  | find_miss | 20.2 | 21.4 | 3:3 | A 快 5.35% |
+  | **iterate** | **8.5** | **10.2** | **4:2** | **A 快 16.32%** |
+  | erase_all | 19.3 | 18.4 | 3:3 | 噪声 |
+  | insert_erase | 48.9 | 49.8 | 3:3 | 噪声 |
+  | churn | 162.4 | 160.5 | 3:3 | 噪声 |
+
+  单次冒烟更差（iterate +114%、find_miss +12%、erase_all +16.5%、insert_erase
+  +14.1%、churn +8.0%），也说明本机 wall-clock 噪声仍偏大，结论只取交错 A/B。
+- 根因：
+  1. **迭代/重哈希的价值局部性依赖桶序与 value 槽位序一致**。emihmap1d 迭代读
+     `_values[_slots[bucket]]`；线性组扫描时两者基本同步（同窗口的槽位相邻分配），
+     跳探打散桶序后，迭代退化为对 ~3.2MB values 数组的随机 gather。
+  2. **miss 的"首个 empty"距离被拉长**：跳探按组跳跃，遇到 empty 的平均步数变大。
+  3. **探测界粒度不匹配**：一个 15 槽组共享一个 bound，它是该组 ~15 个 key 的最大
+     偏移，起不到 emihmap1（15 槽组也是共享，但其探测顺序本身按窗口连续）那样的截断作用。
+- 判定：**否决并回退**。emihmap1d 的探测顺序与 append-only 迭代布局强耦合，
+  去线性化的收益（insert +6.8%）不足以抵消 iterate/find_miss 的系统性退化。
+  若要非线性的 append-only map，应先把迭代改成按 value 槽位序（需要 slot→bucket
+  反向存活信息），属于重设计而非探测微调。
+
+### AL. 已落地：`emihmap4` 三角前缀 + 尾部 key 步长（修复"按迭代序复制"的悬崖，2026-11-28）
+
+- 起点：`server_resutl.txt` 里 `bench_AccidentallyQuadratic`（10M int：随机插满 → 迭代 →
+  无 `reserve` 地 emplace 进第二张表）emilib4 27.68s，而 emhash7 1.53s、emilib1/2 2.1/1.9s。
+  最初假设是 8-bit overflow 计数器饱和；用审计 harness 直接读：`max counter=5, saturated=0,
+  nonzero=71545` → **假设证伪**，计数器从未饱和。
+- 真实机理（诊断插桩，1M int64，仅统计 `find_empty_slot_and_insert` 的探测组数）：
+  - `insert_random` avg 1.07 组、`copy_reserved`（先 reserve 再复制）avg 1.00 组；
+  - 但"迭代序复制 + 边增长" avg **40.46** 组，5M 时 **120.91** 组（max 786），耗时 7.55s。
+  根因不是"顺序插入"本身，而是**同 home 组的长串**：源表按组序遍历，目标表更小，所以
+  目标 home 只是源 home 的粗化，于是"该 home 的 key 成串到达"。三角探测（1,3,6,10…）
+  把整串压进一个连续块，串内第 k 个 key 必须跨过前 k−1 个 → 每串 O(run²)，run 随规模增长。
+- 试过并否决（均为 1M/5M 诊断 + 单 map A/B）：
+  - rehash 重插顺序乘法置换：5M 7.55s→约 7.3s，几乎无效（瓶颈在"用户驱动的插入串"，
+    不在 rehash 重插）；
+  - 三角序列按 key 旋转（`T_{k+s} − T_s`）：无效（仍是"慢速递增 + 局部"，块照样长）；
+  - 纯线性探测（步长 1）：5M **23.3s（更差）**——整串被压成一个环状连续块，
+    后续串只能绕行找洞；
+  - 有界 key 步长（1..63 组）：5M **90s（灾难）**——步长太小逃不出块；
+  - 步长从 home 派生（每 home 一次乘法）：修好了悬崖但每次查找 +3 指令，Ir +14.6%；
+  - **全表奇数 key 步长（double hashing）**：悬崖修得很好，但每次查找都付步长，
+    `find_hit` −14.7%、Ir +17%（与 §5-Z 的结论一致）。
+- 落地形态：`quadratic_prober::prefix = 16` 跳仍走三角步进（保住 home 邻域的局部性），
+  之后切到 `((hash >> 32) | 1)`——奇数保证遍历全表，高位与选 home 的位正交，
+  且对同一 home 串里的不同 key 不同，从而把串打散。关键是 **步长只在 `next()` 里、
+  且只在 `step_ > prefix` 时计算**，并把 `hash` 作为 `next()` 的第二个参数传入：
+  命中在 home 组（绝大多数）时执行的指令与 HEAD 完全一致，构造函数不多一个成员
+  （先试过"构造期算步长 / 存 home 成员"两版，前者 Ir +20%、后者 +14.6%）。
+- 实测（单 map 单 workload，交错 A/B，1M int64；A = HEAD，B = 本改动，正 delta = B 快）：
+
+  | workload | delta | 胜场 | pairs |
+  |---|---|---|---|
+  | insert | +0.44% | 3:5 | 8 |
+  | find_hit | −0.10% | 4:4 | 8 |
+  | find_miss | **+6.87%** | 3:5 | 8 |
+  | iterate | +1.76% | 3:5 | 8 |
+  | erase_all | **+5.02%** | 4:4 | 8 |
+  | insert_erase | −0.71% | 12:4 | 16 |
+  | churn | −0.35% | 4:4 | 8 |
+  | churn_find_miss | −0.45% | 4:4 | 8 |
+
+- 悬崖（诊断程序，int64）：复制 1M **0.163s**（HEAD 0.51s）、5M **0.859s**（HEAD 7.55s，
+  **8.8x**）、10M **1.754s**（mbench 同规模 HEAD 为 22~27.7s，**13x+**）；反序复制 5M
+  **0.786s**（HEAD 5.03s）。`insert_random`/`copy_reserved`/`find_miss` 与 HEAD 同一水平。
+- 指令数（callgrind，300k int64）：`insert_erase` 61,831,567 → 62,448,183（**+1.00%**，
+  Bc +0.42%）；`find_hit` 10,303,000 → 10,906,312（+5.85%）；`find_miss` 8,081,707 →
+  8,677,189（+7.37%）。多出的约 2 条/查找来自"`hash` 作为循环携带的活值传给 `next()`"，
+  **不是多探测**（同一批 A/B 里 `find_miss` 反而快 6.9%），所以 wall-clock 没有回归。
+- 正确性：`test_emihmap4` 全过（含"顺序 int 键"与"高负载 erase+reinsert"）；gcc 16 /
+  clang 20 × C++17/20 × SSE2/AVX2/AVX-512，`-Wall -Wextra -Wshadow -Wconversion(gcc) -Werror`
+  全干净；`-DEMILIB4_DOUBLE_HASH`（§5-Z 的 opt-in）签名同步为两参数后仍可编译运行；
+  ASan+UBSan 构建与运行干净。
+
 ---
 
 ## 6. 本仓库的落地顺序（按"收益/风险"）
